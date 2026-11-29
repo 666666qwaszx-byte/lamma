@@ -1,0 +1,13 @@
+{
+  "name": "lamma-app",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Lamma social app - zero-dependency Node server + PWA",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
