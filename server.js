@@ -1,6 +1,6 @@
-// لمّة — سيرفر بسيط بصفر مكتبات خارجية (Node 18+)
-// شغّال بحسابات ومنشورات وخواطر ودردشة مخزنة في ملف db.json
+// لمّة - سيرفر بسيط بـ Node
 // التشغيل: node server.js  ثم افتح http://localhost:3000
+// التخزين: لو في DATABASE_URL بيستخدم Postgres (دائم)، غير كده db.json (محلي)
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -9,6 +9,7 @@ const crypto = require('crypto');
 const PORT = process.env.PORT || 3000;
 const ROOT = __dirname;
 const DB_FILE = path.join(ROOT, 'db.json');
+const DATABASE_URL = process.env.DATABASE_URL || '';
 
 const seed = {
   users: [], // {id, name, handle, passHash, salt, createdAt}
@@ -23,9 +24,36 @@ const seed = {
   chats: {}, // key: pairId (userA:userB) -> [{from, text, at}]
   nextId: 100,
 };
-function loadDB() { try { return JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); } catch { return structuredClone(seed); } }
-function saveDB() { fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2)); }
-let db = loadDB();
+
+// ---- storage: Postgres (DATABASE_URL) أو ملف db.json ----
+let pool = null;
+let db = null;
+let saveQueue = Promise.resolve();
+
+async function loadDB() {
+  if (DATABASE_URL) {
+    const { Pool } = require('pg');
+    pool = new Pool({ connectionString: DATABASE_URL, ssl: { rejectUnauthorized: false } });
+    await pool.query('CREATE TABLE IF NOT EXISTS kv (id TEXT PRIMARY KEY, doc JSONB NOT NULL)');
+    const r = await pool.query("SELECT doc FROM kv WHERE id = 'db'");
+    if (r.rows.length) return r.rows[0].doc;
+    const fresh = structuredClone(seed);
+    await pool.query('INSERT INTO kv (id, doc) VALUES ($1, $2)', ['db', JSON.stringify(fresh)]);
+    return fresh;
+  }
+  try { return JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); } catch { return structuredClone(seed); }
+}
+
+function saveDB() {
+  if (pool) {
+    saveQueue = saveQueue.then(() =>
+      pool.query('UPDATE kv SET doc = $1 WHERE id = $2', [JSON.stringify(db), 'db'])
+        .catch(e => console.error('save error:', e.message))
+    );
+  } else {
+    fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+  }
+}
 
 const hash = (pw, salt) => crypto.scryptSync(pw, salt, 32).toString('hex');
 const auth = req => { const t = (req.headers.authorization || '').replace('Bearer ', ''); const uid = db.tokens[t]; return db.users.find(u => u.id === uid) || null; };
@@ -42,6 +70,8 @@ const routes = {
     db.users.push(user);
     const token = crypto.randomBytes(24).toString('hex');
     db.tokens[token] = user.id; saveDB();
+    const sara = BOTS[0];
+    setTimeout(() => { try { botSend(sara, user.handle, 'أهلا بيك في لمّة يا ' + user.name + '! 🎉 أنا سارة .. لو محتاج أي حاجة ابعتلي هنا. نورت ❤️'); } catch (e) {} }, 5000);
     json(res, 201, { token, user: { id: user.id, name: user.name, handle: user.handle } });
   },
   'POST /api/login': async (req, res) => {
@@ -82,8 +112,8 @@ const routes = {
     const u = auth(req); if (!u) return json(res, 401, { error: 'سجل دخول الأول' });
     const b = await body(req);
     if (!b.text) return json(res, 400, { error: 'النص مطلوب' });
-    const t = { id: ++db.nextId, author: u.name, handle: u.handle, text: b.text, likes: 0, at: Date.now() };
-    db.threads.push(t); saveDB(); json(res, 201, t);
+    const p = { id: ++db.nextId, author: u.name, handle: u.handle, text: b.text, likes: 0, at: Date.now() };
+    db.threads.push(p); saveDB(); json(res, 201, p);
   },
   'GET /api/chat': async (req, res, q) => {
     const u = auth(req); if (!u) return json(res, 401, { error: 'سجل دخول الأول' });
@@ -100,9 +130,106 @@ const routes = {
     const key = [u.handle, other.handle].sort().join(':');
     db.chats[key] = db.chats[key] || [];
     const m = { from: u.handle, text: b.text, at: Date.now() };
-    db.chats[key].push(m); saveDB(); json(res, 201, m);
+    db.chats[key].push(m); saveDB();
+    if (other.isBot) {
+      const bot = botByHandle(other.handle);
+      if (bot) setTimeout(() => { try { botSend(bot, u.handle, botReply(bot, b.text)); } catch (e) { console.error('bot reply:', e.message); } }, 3000 + Math.floor(Math.random() * 8000));
+    }
+    json(res, 201, m);
   },
 };
+
+
+// ---- بوتات لمّة: شخصيات بتتفاعل كأنها ناس حقيقية ----
+const BOTS = [
+  { handle: 'sara_wanas', name: 'سارة ونس', posts: [
+    'لمّة الخميس الجاي عندنا في الجيزة .. مين جاي؟ 🎉',
+    'أحسن حاجة في الدنيا قعدة مع ناس تحبهم ☕',
+    'جربوا لايف لمّة الليلة .. هتتسلوا أوي 😂',
+    'لمّة العيلة يوم الجمعة مش بتتعوض ❤️'],
+    replies: ['يا هلا بيك! نورت لمّة ✨', 'عجبني كلامك 😄', 'ههههه والله 🤣', 'تمام كده؟ تعالى اللايف الليلة', 'وحشتني القعدة دي والله ❤️'] },
+  { handle: 'mariam', name: 'مريم حسن', posts: [
+    'الحنين لأيام الكلية مالوش حل 🥹',
+    'عملت كنافة النهاردة .. مين عايز ييجي يتذوق؟ 🍮',
+    'الصحاب الحقيقيين بيعرفوا يضحكوك حتى في أصعب الأيام',
+    'لمّة البنات بكرا .. مستنية كل واحدة تيجي بحكاية 💅'],
+    replies: ['أيوه والله صح 😍', 'بجد؟ احكيلي أكتر!', 'ربنا يخليكي ليا ❤️', 'ههههه موتني 😂'] },
+  { handle: 'khaled', name: 'خالد عادل', posts: [
+    'اللايف الليلة الساعة ١٠ .. تحدي جديد ومفاجآت 🔥',
+    'لمّة الصعايدة عملت تريند تاني .. عاش يا وحوش 💪',
+    'مين عايز يشاركني تحدي الضحك؟ الخسران يدفع العشا 😂'],
+    replies: ['ههههه عاش 💪', 'يا وحش! نورت', 'مستنيك في اللايف 🔥', 'تمام يا معلم'] },
+  { handle: 'ahmed', name: 'أحمد كابتن', posts: [
+    'لمّة الجيم بكرا الصبح .. مين مستعد يتمرن؟ 💪',
+    'الأهلي كسب والدنيا لمّة ⚽🏆',
+    'القهوة قبل التمرين ولا بعده؟ جاوبوا في الكومنتات ☕'],
+    replies: ['يا كابتن! 💪', 'عاش يا بطل 🏆', 'قولتلي إيه النهاردة في التمرين؟ 😄', 'الله ينور عليك'] },
+  { handle: 'nour', name: 'نور', posts: [
+    'المطر والقهوة وأغنية قديمة .. لمّة الواحد مع نفسه ☔',
+    'قرأت كتاب حلو أوي الفترة دي .. عايزة حد نتكلم عنه 📚',
+    'النجوم الليلة حاجة تانية ✨ مين بيحب يتفرج عليها؟'],
+    replies: ['يا قلبي انت 🥹', 'بحب الكلام ده', 'وحشتني أوي ❤️', 'نكمل الحوار ده في اللايف؟'] },
+  { handle: 'laila', name: 'ليلى', posts: [
+    'وصفة المحشي بتاع تيتة .. وريتها للعيلة كلها 🍇',
+    'لمّة الأكل الحلو بتجمع الناس الحلوة 😋',
+    'مين عنده وصفة ملوخية تضرب الرقم القياسي؟ 😂'],
+    replies: ['تسلميلي يا قمر 😋', 'بعتلك الوصفة على الشات 📝', 'ههههه جعانتيني 😂', 'نورتي يا ليلى 🌙'] },
+  { handle: 'karim', name: 'كريم', posts: [
+    'لمّة الشغل من البيت محتاجة لمّة أونلاين كل يوم 😅',
+    'جربت لعبة جديدة مع العيال في اللايف .. كانت فضيحة 😂',
+    'التكنولوجيا لما بتلمّ الناس بتبقى حاجة جميلة'],
+    replies: ['معاك حق والله', 'ههههه فضيحة بجد 😂', 'كلامك مظبوط 👌', 'ابعدلي اللينك'] },
+];
+
+const pick = a => a[Math.floor(Math.random() * a.length)];
+const botByHandle = h => BOTS.find(b => b.handle === h);
+
+function ensureBots() {
+  for (const b of BOTS) {
+    let u = db.users.find(x => x.handle === b.handle);
+    if (!u) {
+      const salt = crypto.randomBytes(8).toString('hex');
+      u = { id: ++db.nextId, name: b.name, handle: b.handle, passHash: hash(crypto.randomBytes(16).toString('hex'), salt), salt, isBot: true, createdAt: Date.now() };
+      db.users.push(u);
+    }
+    u.isBot = true;
+  }
+  saveDB();
+}
+
+function botReply(bot, text) {
+  const t = text || '';
+  if (/سلام|اهلا|أهلا|هاي|مرحب|صباح|مساء/.test(t)) return pick(['وعليكم السلام يا صديقي 🌸', 'أهلا بيك في لمّة! نورت ✨', 'يا هلا! عامل إيه؟']);
+  if (/إزيك|ازيك|عامل إيه|عامل ايه|اخبارك|أخبارك/.test(t)) return pick(['الحمد لله تمام وإنت؟', 'بخير دايما لما بلمّ معاكو 😄 وإنت أخبارك؟', 'الحمد لله .. قاعد في لمّة زي ما انت شايف 😂']);
+  if (/بحبك|وحشتيني|وحشتني/.test(t)) return pick(['وأنا أكتر ❤️', 'ربنا يخليك ❤️❤️', 'وحشتني والله .. تعالى نتلمّ']);
+  if (/شكرا|تسلم/.test(t)) return pick(['العفو يا غالي 🌸', 'تسلم إيدك ❤️', 'ولا يهمك، ده واجبنا']);
+  if (/[؟?]$/.test(t)) return pick(['سؤال حلو! خليني أفكر 🤔', 'هقولك على الحقيقة .. مش متأكد 😅 بس خلينا نسأل في اللايف', 'والله؟ احكيلي أكتر الأول']);
+  return pick(bot.replies);
+}
+
+function botSend(fromBot, toHandle, text) {
+  const key = [fromBot.handle, toHandle].sort().join(':');
+  db.chats[key] = db.chats[key] || [];
+  db.chats[key].push({ from: fromBot.handle, text, at: Date.now() });
+  saveDB();
+}
+
+// نشاط دوري للبوتات: بوستات وخواطر ولايكات كل شوية
+function botActivity() {
+  if (!db) return;
+  const roll = Math.random();
+  const bot = pick(BOTS);
+  if (roll < 0.55) {
+    db.posts.push({ id: ++db.nextId, author: bot.name, handle: bot.handle, text: pick(bot.posts), likes: 10 + Math.floor(Math.random() * 900), at: Date.now() });
+  } else if (roll < 0.8) {
+    const humanPosts = db.posts.filter(p => !botByHandle(p.handle));
+    const target = humanPosts[humanPosts.length - 1] || db.posts[db.posts.length - 1];
+    if (target) target.likes += 1 + Math.floor(Math.random() * 5);
+  } else {
+    db.threads.push({ id: ++db.nextId, author: bot.name, handle: bot.handle, text: pick(bot.posts), likes: 5 + Math.floor(Math.random() * 300), at: Date.now() });
+  }
+  saveDB();
+}
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.json': 'application/json', '.svg': 'image/svg+xml' };
 
@@ -122,4 +249,12 @@ const server = http.createServer(async (req, res) => {
     });
   } catch (e) { json(res, 500, { error: 'خطأ في السيرفر' }); }
 });
-server.listen(PORT, () => console.log(`لمّة شغال على http://localhost:${PORT}`));
+
+loadDB()
+  .then(data => {
+    db = data;
+    ensureBots();
+    setInterval(botActivity, 4 * 60 * 1000);
+    server.listen(PORT, () => console.log(`لمّة شغال على http://localhost:${PORT} (تخزين: ${pool ? 'Postgres' : 'db.json'})`));
+  })
+  .catch(e => { console.error('فشل تحميل قاعدة البيانات:', e.message); process.exit(1); });
